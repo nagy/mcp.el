@@ -16,6 +16,14 @@ This is an Emacs client for interfacing with [[https://modelcontextprotocol.io/i
 
 * Installation
 Need Emacs 30 or higher version
+
+The flake package accepts overrides, so a Nix user can build it against
+another Emacs or another dependency set:
+#+begin_src nix
+  inputs.mcp.packages.${system}.mcp.override {
+    emacs = pkgs.emacs-nox;
+  }
+#+end_src
 #+begin_src elisp
   (use-package mcp
     :ensure t

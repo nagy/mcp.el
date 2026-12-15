@@ -4,25 +4,24 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
+    # Formatter driver behind `nix fmt`.  Its nixpkgs must follow ours, or
+    # the formatters run against an interpreter we do not build with.
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    inputs@{ flake-parts, ... }:
-    # Date of the last commit as YYYY-MM-DD, folded into the version string
-    # below.  Flake source info gives it as e.g. "20260922133522", so slice out
-    # the year, month and day and glue them with hyphens.  A tree without
-    # commits has no date, so fall back to the epoch.
-    let
-      stamp =
-        let
-          date = inputs.self.sourceInfo.lastModifiedDate;
-        in
-        if date == null then "19700101000000" else date;
-      commitDate = "${builtins.substring 0 4 stamp}-${
-        builtins.substring 4 2 stamp
-      }-${builtins.substring 6 2 stamp}";
-    in
+    inputs@{
+      flake-parts,
+      treefmt-nix,
+      ...
+    }:
     flake-parts.lib.mkFlake { inherit inputs; } {
+      # Adds `checks.treefmt` and the `nix fmt` app.
+      imports = [ treefmt-nix.flakeModule ];
+
       # Elisp is architecture independent, so there is no cost in evaluating
       # both Linux arches.
       systems = [
@@ -38,72 +37,103 @@
           ...
         }:
         let
-          inherit (pkgs.emacsPackages) melpaBuild;
           # Elisp dependencies from the Package-Requires header that nixpkgs
           # already packages.
-          emacsDeps = with pkgs.emacsPackages; [ jsonrpc plz ];
-          # Emacs with the dependencies on EMACSLOADPATH, for batch test runs.
+          emacsDeps = with pkgs.emacsPackages; [
+            jsonrpc
+            plz
+          ];
+          # Emacs with the dependencies on EMACSLOADPATH, for batch test runs
+          # and for the VM test.  The package builds with its own set instead.
           emacs = pkgs.emacsPackages.emacsWithPackages (_: emacsDeps);
           # Byte-compiled leftovers from a local session must never shadow the
           # sources the tests load.
           src = lib.cleanSourceWith {
             src = ./.;
-            filter = path: type: !(lib.hasSuffix ".elc" path);
+            filter = path: _type: !(lib.hasSuffix ".elc" path);
           };
+
+          # The package stays overridable, so a consumer can swap the Emacs,
+          # the dependency set or the source:
+          #   inputs.mcp.packages.${system}.mcp.override {
+          #     emacs = pkgs.emacs-nox;
+          #   }
+          mcp = pkgs.lib.makeOverridable (
+            {
+              # One Emacs package set supplies every dependency, so an
+              # override of this argument moves all of them.
+              emacs ? pkgs.emacs,
+              # `melpaBuild' closes over the Emacs of its package set, so an
+              # `emacs' argument on the build itself does nothing.  Derive
+              # the set from the chosen Emacs instead.
+              emacsPackages ? pkgs.emacsPackagesFor emacs,
+              melpaBuild ? emacsPackages.melpaBuild,
+              # Require this list to move with the package set: a dependency
+              # built for another Emacs fails to load at byte-compile time.
+              packageRequires ? with emacsPackages; [
+                jsonrpc
+                plz
+              ],
+              # Matches the `Version' header of mcp.el.
+              version ? "0.1.0",
+              # A fork may build from another tree.  The default drops VCS
+              # metadata and stale byte-code.
+              packageSrc ? src,
+            }:
+            melpaBuild {
+              pname = "mcp";
+              inherit version packageRequires;
+              src = packageSrc;
+
+              # Byte-compilation warnings fail the build.
+              # lint gate tracked in AGENTS.md.
+              turnCompilationWarningToError = true;
+
+              meta = {
+                description = "Emacs client and server hub for the Model Context Protocol";
+                longDescription = ''
+                  Connects Emacs to Model Context Protocol servers, locally over
+                  stdio and remotely over Streamable HTTP.  Provides the low-level
+                  jsonrpc-based client in mcp.el, gptel-compatible tool adapters,
+                  and mcp-hub.el, a buffer for starting servers and browsing the
+                  tools, prompts and resources they expose.
+
+                  Targets the stateless 2026-07-28 protocol revision, where every
+                  request carries its protocol version and client capabilities
+                  instead of relying on an initialize handshake.
+                '';
+                # GNU General Public License v3, per the file headers.
+                license = lib.licenses.gpl3Plus;
+                homepage = "https://github.com/lizqwerscott/mcp.el";
+                maintainers = with lib.maintainers; [ ];
+                # mcp.el runs Emacs 30.1 or later on any platform Emacs supports.
+                # The nixpkgs Emacs in the devShell is newer than that floor.
+                platforms = lib.platforms.unix;
+              };
+            }
+          ) { };
         in
         {
-          packages.mcp = melpaBuild {
-            pname = "mcp";
-            # Nix rejects versions it cannot parse.  Convention for unreleased
-            # packages: <upstream-version>-unstable-<YYYY-MM-DD>.  Derived from
-            # the flake's own source info, so it never goes stale.
-            version = "0.1.0-unstable-${commitDate}";
-
-            src = src;
-
-            packageRequires = emacsDeps;
-
-            # Byte-compilation warnings fail the build.
-            # lint gate tracked in AGENTS.md.
-            turnCompilationWarningToError = true;
-
-            meta = {
-              description = "Emacs client and server hub for the Model Context Protocol";
-              longDescription = ''
-                Connects Emacs to Model Context Protocol servers, locally over
-                stdio and remotely over Streamable HTTP.  Provides the low-level
-                jsonrpc-based client in mcp.el, gptel-compatible tool adapters,
-                and mcp-hub.el, a buffer for starting servers and browsing the
-                tools, prompts and resources they expose.
-
-                Targets the stateless 2026-07-28 protocol revision, where every
-                request carries its protocol version and client capabilities
-                instead of relying on an initialize handshake.
-              '';
-              # GNU General Public License v3, per the file headers.
-              license = lib.licenses.gpl3Plus;
-              homepage = "https://github.com/lizqwerscott/mcp.el";
-              maintainers = with lib.maintainers; [ ];
-              # mcp.el runs Emacs 30.1 or later on any platform Emacs supports.
-              # The nixpkgs Emacs in the devShell is newer than that floor.
-              platforms = lib.platforms.unix;
-            };
+          packages = {
+            inherit mcp;
+            default = mcp;
           };
-
-          packages.default = config.packages.mcp;
 
           # Unit tests: request metadata, HTTP body readers, MRTR helpers.
           # No network access and no subprocesses.
-          checks.ert = pkgs.runCommand "mcp-ert" {
-            nativeBuildInputs = [ emacs ];
-            inherit src;
-          } ''
-            export HOME=$TMPDIR
-            emacs --batch --eval "(require 'package)" -f package-initialize \
-              -L "$src" -L "$src/test" -l ert -l mcp-test.el \
-              -f ert-run-tests-batch-and-exit
-            touch $out
-          '';
+          checks.ert =
+            pkgs.runCommand "mcp-ert"
+              {
+                nativeBuildInputs = [ emacs ];
+                inherit src;
+              }
+              ''
+                export HOME=$TMPDIR
+                emacs --batch --eval "(require 'package)" -f package-initialize \
+                  -L "$src" -L "$src/test" -l ert -l mcp-test.el \
+                  -f ert-run-tests-batch-and-exit
+                touch $out
+              '';
 
           # Network test: two VMs, real sockets, real subprocesses.  The ERT
           # suite can only stub the transport, so this is the check that sees
@@ -166,10 +196,20 @@
             '';
           };
 
+          # One formatter set for the tree.  `nix flake check` runs the same
+          # treefmt in check mode, so a commit cannot leave it unformatted.
+          treefmt.programs.nixfmt.enable = true;
+
           devShells.default = pkgs.mkShell {
             # Emacs is 31.1 here while the package header keeps a 30.1 floor:
             # nixpkgs-unstable no longer carries emacs30.
-            packages = [ emacs pkgs.curl ];
+            packages = [
+              emacs
+              pkgs.curl
+              # `treefmt` in the shell, so formatting works without Nix
+              # evaluation on every run.
+              config.treefmt.build.wrapper
+            ];
           };
         };
     };
