@@ -48,43 +48,10 @@
 (require 'url)
 (require 'mcp-transport)
 
-(defconst mcp--support-versions (list "2025-03-26" "2024-11-05")
-  "MCP support version.")
-
 (defcustom mcp-server-start-time 60
   "The Seconds of mcp server start time."
   :group 'mcp
   :type 'integer)
-
-(defcustom mcp-server-wait-initial-time 2
-  "Seconds to wait after server init before fetching MCP resources.
-
-This delay is applied after server initialization completes, but
-before requesting tools, prompts and resources. Gives the server
-time to fully initialize all components before handling requests."
-  :group 'mcp
-  :type 'integer)
-
-(defcustom mcp-log-level 'info
-  "The min log level for mcp server.
-Available levels:
-- debug: Detailed debugging information (function entry/exit points)
-- info: General informational messages (operation progress updates)
-- notice: Normal but significant events (configuration changes)
-- warning: Warning conditions (deprecated feature usage)
-- error: Error conditions (operation failures)
-- critical: Critical conditions (system component failures)
-- alert: Action must be taken immediately (data corruption detected)
-- emergency: System is unusable (complete system failure)"
-  :group 'mcp
-  :type '(choice (const :tag "debug" debug)
-          (const :tag "info" info)
-          (const :tag "notice" notice)
-          (const :tag "warning" warning)
-          (const :tag "error" error)
-          (const :tag "critical" critical)
-          (const :tag "alert" alert)
-          (const :tag "emergency" emergency)))
 
 (defcustom mcp-log-size nil
   "Maximum size for logging jsonrpc event.  0 disables, nil means infinite."
@@ -108,30 +75,28 @@ than a request."
 (defvar mcp-server-connections (make-hash-table :test #'equal)
   "Mcp server process.")
 
-(defun mcp-request-dispatcher (name method params)
-  "Default handler for MCP server requests.
-NAME identifies the server connection. METHOD is the requested
-method name. PARAMS contains the method parameters.
+(defun mcp--roots-result (roots)
+  "Return ROOTS as a ListRootsResult plist.
+ROOTS holds directory strings or ready-made root plists."
+  (list :roots
+        (if roots
+            (vconcat (mapcar (lambda (root)
+                               (if (stringp root)
+                                   (list :uri (concat "file://" (expand-file-name root))
+                                         :name (file-name-nondirectory
+                                                (directory-file-name root)))
+                                 root))
+                             roots))
+          [])))
 
-This basic implementation just logs the request. Applications
-should override this to implement actual request handling."
-  (pcase method
-    ('roots/list
-     (if-let* ((connection (gethash name mcp-server-connections)))
-         (let ((roots (condition-case nil
-                          (mcp--roots connection)
-                        (error nil))))
-           (list :roots (if roots
-                            (vconcat (mapcar (lambda (root)
-                                               (if (stringp root)
-                                                   (list :uri (concat "file://" (expand-file-name root))
-                                                         :name (file-name-nondirectory (directory-file-name root)))
-                                                 root))
-                                             roots))
-                          [])))
-       (list :roots [])))
-    (_
-     (message "%s Received request: method=%s, params=%s" name method params))))
+(defun mcp--reject-server-request (name method _params)
+  "Refuse an unsolicited request from server NAME.
+The stateless revision replaced server-initiated requests with multi
+round-trip requests, so a server sending one contradicts the protocol
+version it answered with.  METHOD names the refused request."
+  (jsonrpc-error :code -32601
+                 :message (format "server %s sent %s, which this protocol revision does not allow"
+                                  name method)))
 
 (defun mcp-notification-dispatcher (connection name method params)
   "Handle notifications from MCP server.
@@ -187,72 +152,120 @@ Returns nil if URL is invalid or not HTTP/HTTPS."
                         80))
               :path filename)))))
 
-(defun mcp--send-initial-message (connection &optional check-sse syncp)
-  "Send initialization message to MCP server CONNECTION.
+(defun mcp--discover (connection syncp callback error-callback)
+  "Ask CONNECTION which protocol versions and capabilities it supports.
+CALLBACK receives the result plist.  ERROR-CALLBACK receives a code
+and a message.
 
-This function sends the initial handshake message to establish communication
-with the MCP server. It is called internally during server connection setup.
+`server/discover' is an ordinary request, not a handshake.  A modern
+server answers it from scratch, and the answer also gives us the
+server identity that the removed `initialize' response used to carry."
+  (let* ((request-args `(,connection
+                         :server/discover
+                         nil
+                         :timeout ,mcp-server-start-time))
+         (async-args (append request-args
+                             (list :success-fn callback
+                                   :error-fn
+                                   (jsonrpc-lambda (&key code message data)
+                                     (funcall error-callback code message data))
+                                   :timeout-fn
+                                   (lambda ()
+                                     (funcall error-callback 124 "timeout"))))))
+    (if syncp
+        (condition-case-unless-debug err
+            (progn
+              (funcall callback (apply #'jsonrpc-request request-args))
+              t)
+          (jsonrpc-error
+           (pcase err
+             (`(jsonrpc-error ,_ (jsonrpc-error-code . ,code) (jsonrpc-error-message . ,message) (jsonrpc-error-data . ,data))
+              (funcall error-callback code message data))
+             (`(jsonrpc-error ,_ (jsonrpc-error-message . "Timed out"))
+              (funcall error-callback 124 "timeout" nil)))
+           nil))
+      (apply #'jsonrpc-async-request async-args))))
 
-CONNECTION is the MCP connection object representing the server connection.
-CHECK-SSE is an optional boolean flag indicating whether to verify is SSE
-mcp server before sending.
-SYNCP specifies if the operation should be synchronous or asynchronous."
-  (let* ((init-fn (if syncp #'mcp-sync-initialize-message #'mcp-async-initialize-message))
-         (callback-fn (lambda (protocolVersion serverInfo capabilities)
-                        (if (cl-find protocolVersion mcp--support-versions :test #'string=)
-                            (progn
-                              (message "[mcp] Connected! Server `MCP (%s)' now managing." (jsonrpc-name connection))
-                              (setf (mcp--capabilities connection) capabilities
-                                    (mcp--server-info connection) serverInfo)
-                              ;; Notify server initialized
-                              (mcp-notify connection
-                                          :notifications/initialized)
-                              (when (mcp--initial-callback connection)
-                                (funcall (mcp--initial-callback connection) connection))
-                              (let* ((capability-handlers
-                                      (lambda ()
-                                        ;; Handle logging
-                                        (when (plist-member capabilities :logging)
-                                          (funcall (if syncp #'mcp-sync-set-log-level #'mcp-async-set-log-level) connection mcp-log-level))
-                                        ;; Get prompts
-                                        (when (plist-member capabilities :prompts)
-                                          (funcall (if syncp #'mcp-sync-list-prompts #'mcp-async-list-prompts) connection (mcp--prompts-callback connection)))
-                                        ;; Get tools
-                                        (when (plist-member capabilities :tools)
-                                          (funcall (if syncp #'mcp-sync-list-tools #'mcp-async-list-tools) connection (mcp--tools-callback connection)))
-                                        ;; Get resources
-                                        (when (plist-member capabilities :resources)
-                                          (funcall (if syncp #'mcp-sync-list-resources #'mcp-async-list-resources) connection (mcp--resources-callback connection)))
-                                        ;; Get templace resources
-                                        (when (plist-member capabilities :resources)
-                                          (funcall (if syncp #'mcp-sync-list-resource-templates #'mcp-async-list-resource-templates) connection (mcp--resources-templates-callback connection))))))
-                                (if (not syncp)
-                                    (run-with-idle-timer mcp-server-wait-initial-time
-                                                         nil
-                                                         capability-handlers)
-                                  (sit-for mcp-server-wait-initial-time)
-                                  ;; REVIEW 2025-07-17: This needs to happen here,
-                                  ;;   because the following callbacks might rely
-                                  ;;   on the connection status.
-                                  (setf (mcp--status connection) 'connected)
-                                  (funcall capability-handlers)))
+(defconst mcp--unsupported-protocol-version -32022
+  "JSON-RPC error code for a protocol version the server rejects.")
 
-                              (setf (mcp--status connection) 'connected))
-                          (progn
-                            (message "[mcp] Error %s server protocolVersion(%s) not support, client Version: %s."
-                                     (jsonrpc-name connection)
-                                     protocolVersion
-                                     mcp--support-versions)
-                            (mcp-stop-server (jsonrpc-name connection))))))
-         (error-callback-fn (lambda (code message)
-                              (mcp-stop-server (jsonrpc-name connection))
-                              (setf (mcp--status connection) 'error)
-                              (when (mcp--error-callback connection)
-                                (funcall (mcp--error-callback connection) code message))
-                              (message "Sadly, %s mpc server reports %s: %s"
-                                       (jsonrpc-name connection) code message)))
-         (args `(,connection ,check-sse ,callback-fn ,error-callback-fn)))
-    (apply init-fn args)))
+(defun mcp--supported-versions-of (data)
+  "Return the supported protocol versions named in error DATA.
+DATA is the optional `data' member of a JSON-RPC error object."
+  (append (plist-get data :supported) nil))
+
+(defun mcp--connect-failed (connection code message &optional data)
+  "Report CODE and MESSAGE for CONNECTION and stop it.
+DATA is the optional error object payload.  For an unsupported protocol
+version it names the versions the server accepts, which is the only way
+the user learns what to aim for."
+  (mcp-stop-server (jsonrpc-name connection))
+  (setf (mcp--status connection) 'error)
+  (let* ((supported (mcp--supported-versions-of data))
+         (message (if (and (= code mcp--unsupported-protocol-version)
+                           supported)
+                      (format "%s (server supports: %s)"
+                              message
+                              (string-join supported ", "))
+                    message)))
+    (when (mcp--error-callback connection)
+      (funcall (mcp--error-callback connection) code message))
+    (message "Sadly, %s mpc server reports %s: %s"
+             (jsonrpc-name connection) code message)))
+
+(defun mcp--on-discovered (connection result syncp)
+  "Apply the `server/discover' RESULT to CONNECTION and load its lists."
+  (let* ((versions (append (plist-get result :supportedVersions) nil))
+         (capabilities (plist-get result :capabilities))
+         (server-info (plist-get (plist-get result :_meta)
+                                 :io.modelcontextprotocol/serverInfo)))
+    (if (not (member mcp--protocol-version versions))
+        (mcp--connect-failed connection
+                             mcp--unsupported-protocol-version
+                             (format "server supports %s, client needs %s"
+                                     (if versions
+                                         (string-join versions ", ")
+                                       "no protocol version")
+                                     mcp--protocol-version))
+      (setf (mcp--capabilities connection) capabilities
+            (mcp--server-info connection) server-info
+            (mcp--instructions connection) (plist-get result :instructions)
+            ;; Connected before the callbacks run: they read the status.
+            (mcp--status connection) 'connected)
+      (message "[mcp] Connected! Server `MCP (%s)' now managing."
+               (jsonrpc-name connection))
+      (when (mcp--initial-callback connection)
+        (funcall (mcp--initial-callback connection) connection))
+      (mcp--fetch-capabilities connection syncp))))
+
+(defun mcp--fetch-capabilities (connection syncp)
+  "Fetch the lists advertised by the capabilities of CONNECTION."
+  (let ((capabilities (mcp--capabilities connection)))
+    (when (plist-member capabilities :prompts)
+      (funcall (if syncp #'mcp-sync-list-prompts #'mcp-async-list-prompts)
+               connection
+               (mcp--prompts-callback connection)))
+    (when (plist-member capabilities :tools)
+      (funcall (if syncp #'mcp-sync-list-tools #'mcp-async-list-tools)
+               connection
+               (mcp--tools-callback connection)))
+    (when (plist-member capabilities :resources)
+      (funcall (if syncp #'mcp-sync-list-resources #'mcp-async-list-resources)
+               connection
+               (mcp--resources-callback connection))
+      (funcall (if syncp #'mcp-sync-list-resource-templates #'mcp-async-list-resource-templates)
+               connection
+               (mcp--resources-templates-callback connection)))))
+
+(defun mcp--start-connection (connection syncp)
+  "Discover what CONNECTION supports, then load its lists.
+SYNCP selects the synchronous request path."
+  (mcp--discover connection
+                 syncp
+                 (lambda (result)
+                   (mcp--on-discovered connection result syncp))
+                 (lambda (code message data)
+                   (mcp--connect-failed connection code message data))))
 
 (defun mcp--server-running-p (name)
   "Return non-nil if server NAME is in running state."
@@ -356,7 +369,8 @@ in the `mcp-server-connections` hash table for future reference."
                                   :timeout ,(or timeout jsonrpc-default-request-timeout)
                                   :events-buffer-config (:size ,mcp-log-size)
                                   :request-dispatcher ,(lambda (_ method params)
-                                                         (funcall #'mcp-request-dispatcher name method params))
+                                                         (funcall #'mcp--reject-server-request
+                                                                  name method params))
                                   :notification-dispatcher ,(lambda (connection method params)
                                                               (funcall #'mcp-notification-dispatcher connection name method params))
                                   :on-shutdown ,(lambda (_)
@@ -374,15 +388,12 @@ in the `mcp-server-connections` hash table for future reference."
                                             :path (plist-get server-config :path)
                                             :token (plist-get server-config :token)
                                             :headers (plist-get server-config :headers)))))))
-        ;; Initialize connection
         (puthash name connection mcp-server-connections)
-        ;; Send the Initialize message
+        ;; Discover what the server supports, then load its lists.
         (let* ((msg-fn (lambda ()
                          (condition-case-unless-debug err
                              (if (jsonrpc-running-p connection)
-                                 (when (or (equal connection-type 'stdio)
-                                           (equal connection-type 'http))
-                                   (mcp--send-initial-message connection t syncp))
+                                 (mcp--start-connection connection syncp)
                                (error "Process start error"))
                            (error
                             (mcp-stop-server (jsonrpc-name connection))
@@ -453,6 +464,9 @@ The function extracts text content from the result, concatenating it into
 a single string if multiple text entries are present.
 
 Returns the concatenated text or nil if no text content is found."
+  (when (mcp--input-required-p res)
+    (signal 'mcp-input-required
+            "tool call returned an interim result that asked for input"))
   (string-join
    (cl-remove-if #'null
                  (mapcar (lambda (content)
@@ -485,6 +499,104 @@ Returns a plist of argument names and values ready for tool invocation."
                       (append args
                               (when (> need-length 0)
                                 (make-list need-length nil)))))))
+
+;;; Multi round-trip requests
+
+;; A server may answer tools/call, prompts/get or resources/read with
+;; resultType "input_required" instead of a result.  The client gathers
+;; the requested input, then repeats the request with the answers and the
+;; opaque requestState echoed back.  Every retry is a new JSON-RPC request:
+;; nothing about the original call survives on the server.
+
+(defconst mcp--mrtr-max-rounds 8
+  "How many times one request may answer server input requests.")
+
+;; Mirrors the server-side MissingRequiredClientCapability code.  It labels
+;; the error handed to `mcp-connect-server' style callbacks, not a message
+;; sent to the server.
+(defconst mcp--input-required-code -32021
+  "Error code reported when the client cannot provide requested input.")
+
+(define-error 'mcp-input-required
+  "MCP server requires client input that this client cannot provide")
+
+(defun mcp--input-required-p (result)
+  "Return non-nil when RESULT asks for more client input.
+Results from earlier revisions carry no `resultType' and mean complete."
+  (equal (plist-get result :resultType) "input_required"))
+
+(defun mcp--mrtr-responses (roots input-requests)
+  "Return responses for the INPUT-REQUESTS of a multi round-trip request.
+ROOTS holds the client roots to offer.  INPUT-REQUESTS maps
+server-chosen keys to request objects.  Signal `mcp-input-required' for a
+request this client cannot answer, which is only possible for
+capabilities it never declared."
+  (let (responses)
+    (cl-loop for (key request) on input-requests by #'cddr
+             do (let ((method (plist-get request :method)))
+                  (pcase method
+                    ("roots/list"
+                     (setq responses (append responses
+                                             (list key (mcp--roots-result roots)))))
+                    (_ (signal 'mcp-input-required
+                               (format "server asked for %s, which this client cannot provide"
+                                       method))))))
+    responses))
+
+(defun mcp--mrtr-retry-params (roots params result)
+  "Return PARAMS extended with the answers RESULT asks for.
+ROOTS holds the client roots to offer."
+  (let ((requests (plist-get result :inputRequests))
+        (state (plist-get result :requestState)))
+    (append (mcp--params-to-plist params)
+            (when requests
+              (list :inputResponses (mcp--mrtr-responses roots requests)))
+            ;; The server's opaque state must come back untouched, and must
+            ;; not appear when the server sent none.
+            (when state
+              (list :requestState state)))))
+
+(cl-defun mcp--request-with-input (connection method params)
+  "Send METHOD to CONNECTION with PARAMS, answering server input requests.
+Return the final complete result."
+  (let ((round 0))
+    (while t
+      (let ((result (jsonrpc-request connection method params
+                                     :timeout (mcp--timeout connection))))
+        (unless (mcp--input-required-p result)
+          (cl-return-from mcp--request-with-input result))
+        (setq round (1+ round))
+        (when (> round mcp--mrtr-max-rounds)
+          (signal 'mcp-input-required
+                  (format "%s asked for input %d times" method round)))
+        (setq params (mcp--mrtr-retry-params (mcp--roots connection) params result))))))
+
+(defun mcp--request-with-input-async (connection method params callback error-callback)
+  "Send METHOD to CONNECTION with PARAMS asynchronously.
+CALLBACK receives the final result.  ERROR-CALLBACK receives a code and
+a message, including when the requested input cannot be provided."
+  (cl-labels ((send (params round)
+                (jsonrpc-async-request
+                 connection method params
+                 :timeout (mcp--timeout connection)
+                 :success-fn
+                 (lambda (result)
+                   (if (not (mcp--input-required-p result))
+                       (funcall callback result)
+                     (condition-case err
+                         (if (>= round mcp--mrtr-max-rounds)
+                             (signal 'mcp-input-required
+                                     (format "%s asked for input %d times"
+                                             method (1+ round)))
+                           (send (mcp--mrtr-retry-params (mcp--roots connection) params result)
+                                 (1+ round)))
+                       (mcp-input-required
+                        (funcall error-callback mcp--input-required-code
+                                 (error-message-string err))))))
+                 :error-fn
+                 (jsonrpc-lambda (&key code message _data)
+                   (funcall error-callback code message)))))
+    (send params 0)))
 
 ;;;###autoload
 (defun mcp-make-text-tool (name tool-name &optional asyncp)
@@ -538,173 +650,6 @@ the response to extract and return text content."
          :description description
          :args
          (mcp--parse-tool-args properties (or required '())))))))
-
-(defun mcp--set-log-level (connection log-level syncp)
-  "Helper function to set the log level for the MCP server.
-
-CONNECTION is the MCP connection object.
-LOG-LEVEL is the desired log level.
-SYNCP specifies if the operation should be synchronous or asynchronous.
-
-See `mcp-async-set-log-level' and `mcp-sync-set-log-level'."
-  (let* ((success-fn (lambda (res)
-                       (message "[mcp] setLevel success: %s" res)))
-         (error-fn (jsonrpc-lambda (&key code message _data)
-                     (message "Sadly, %s mpc server reports %s: %s"
-                              (jsonrpc-name connection) code message)))
-         (args `(,connection
-                 :logging/setLevel
-                 ,(list :level (format "%s" log-level))
-                 :timeout ,(mcp--timeout connection)
-                 ,@(unless syncp `(:success-fn
-                                   ,success-fn))
-                 ,@(unless syncp `(:error-fn
-                                   ,error-fn)))))
-    (if syncp
-        (condition-case-unless-debug res
-            (apply #'jsonrpc-request
-                   args)
-          (jsonrpc-error
-           (pcase res
-             (`(jsonrpc-error ,_ (jsonrpc-error-code . ,code) (jsonrpc-error-message . ,message) ,_)
-              (funcall error-fn (list :code code :message message))
-              nil)))
-          (:success (funcall success-fn res) t))
-      (apply #'jsonrpc-async-request
-             args))))
-
-(defun mcp-async-set-log-level (connection log-level)
-  "Asynchronously set the log level for the MCP server.
-
-CONNECTION is the MCP connection object.
-LOG-LEVEL is the desired log level, which must be one of:
-- `debug': Detailed debugging information (function entry/exit points)
-- `info': General informational messages (operation progress updates)
-- `notice': Normal but significant events (configuration changes)
-- `warning': Warning conditions (deprecated feature usage)
-- `error': Error conditions (operation failures)
-- `critical': Critical conditions (system component failures)
-- `alert': Action must be taken immediately (data corruption detected)
-- `emergency': System is unusable (complete system failure)
-
-On success, displays a message confirming the log level change.
-On error, displays an error message with the server's response code and message."
-  (mcp--set-log-level connection log-level nil))
-
-(defun mcp-sync-set-log-level (connection log-level)
-  "Synchronously set the log level for the MCP server.
-
-CONNECTION is the MCP connection object.
-LOG-LEVEL is the desired log level, which must be one of:
-- `debug': Detailed debugging information (function entry/exit points)
-- `info': General informational messages (operation progress updates)
-- `notice': Normal but significant events (configuration changes)
-- `warning': Warning conditions (deprecated feature usage)
-- `error': Error conditions (operation failures)
-- `critical': Critical conditions (system component failures)
-- `alert': Action must be taken immediately (data corruption detected)
-- `emergency': System is unusable (complete system failure)
-
-On success, displays a message confirming the log level change.
-On error, displays an error message with the server's response code and message."
-  (mcp--set-log-level connection log-level 'sync))
-
-(defun mcp-async-ping (connection)
-  "Send an asynchronous ping request to the MCP server via CONNECTION.
-
-The function uses `jsonrpc-async-request' to send a ping request.
-On success, it displays a message with the response.
-On error, it displays an error message with the code from the server."
-  (jsonrpc-async-request connection
-                         :ping
-                         nil
-                         :timeout (mcp--timeout connection)
-                         :success-fn
-                         (lambda (res)
-                           (message "[mcp] ping success: %s" res))
-                         :error-fn (jsonrpc-lambda (&key code message _data)
-                                     (message "Sadly, %s mpc server reports %s: %s"
-                                              (jsonrpc-name connection) code message))))
-
-(defun mcp--initialize-message (connection _check-sse callback &optional error-callback syncp)
-  "Helper function to send an `initialize' request to the CONNECTION.
-
-CONNECTION is the MCP connection object.
-CHECK-SSE is an optional boolean flag indicating whether to verify is SSE
-mcp server before sending.
-CALLBACK is a function to call upon successful initialization.
-ERROR-CALLBACK is an optional function to call if an error occurs.
-SYNCP specifies if the operation should be synchronous or asynchronous.
-
-See `mcp-async-initialize-message' and `mcp-sync-initialize-message'."
-  (let* ((success-fn (lambda (res)
-                       (cl-destructuring-bind (&key protocolVersion serverInfo capabilities &allow-other-keys) res
-                         (funcall callback protocolVersion serverInfo capabilities))))
-         (error-fn (jsonrpc-lambda (&key code message _data)
-                     (if error-callback
-                         (funcall error-callback code message)
-                       (message "Sadly, %s mpc server reports %s: %s"
-                                (jsonrpc-name connection) code message))))
-         (timeout-fn (lambda ()
-                       (if error-callback
-                           (funcall error-callback 124 "timeout")
-                         (message "Sadly, mcp server (%s) timed out"
-                                  (jsonrpc-name connection)))))
-         (args `(,connection
-                 :initialize
-                 (:protocolVersion ,(car mcp--support-versions)
-                  :capabilities (:roots (:listChanged t))
-                  :clientInfo (:name "mcp-emacs" :version "0.1.0"))
-                 ,@(unless syncp `(:success-fn
-                                   ,success-fn))
-                 ,@(unless syncp `(:error-fn
-                                   ,error-fn))
-                 :timeout ,mcp-server-start-time
-                 ,@(unless syncp `(:timeout-fn
-                                   ,timeout-fn)))))
-    (if syncp
-        (condition-case-unless-debug res
-            (apply #'jsonrpc-request
-                   args)
-          (jsonrpc-error
-           (pcase res
-             (`(jsonrpc-error ,_ (jsonrpc-error-code . ,code) (jsonrpc-error-message . ,message) ,_)
-              (funcall error-fn (list :code code :message message))
-              nil)
-             (`(jsonrpc-error ,_ (jsonrpc-error-message . "Timed out"))
-              (funcall timeout-fn)
-              nil)))
-          (:success
-           (cl-destructuring-bind (&key protocolVersion serverInfo capabilities &allow-other-keys) res
-             (funcall callback protocolVersion serverInfo capabilities))))
-      (apply #'jsonrpc-async-request
-             args))))
-
-(defun mcp-async-initialize-message (connection check-sse callback &optional error-callback)
-  "Sending an `initialize' request to the CONNECTION.
-
-CONNECTION is the MCP connection object.
-CHECK-SSE is an optional boolean flag indicating whether to verify is SSE
-mcp server before sending.
-CALLBACK is a function to call upon successful initialization.
-ERROR-CALLBACK is an optional function to call if an error occurs.
-
-This function sends an `initialize' request to the server
-with the client's capabilities and version information."
-  (mcp--initialize-message connection check-sse callback error-callback))
-
-(defun mcp-sync-initialize-message (connection check-sse callback &optional error-callback)
-  "Sending an `initialize' request to the CONNECTION.
-
-CONNECTION is the MCP connection object.
-CHECK-SSE is an optional boolean flag indicating whether to verify is SSE
-mcp server before sending.
-CALLBACK is a function to call upon successful initialization.
-ERROR-CALLBACK is an optional function to call if an error occurs.
-
-This function sends an `initialize' request to the server
-with the client's capabilities and version information."
-  (mcp--initialize-message connection check-sse callback error-callback 'sync))
 
 (defun mcp--list-items (connection method key-name slot-name callback error-callback syncp)
   "Helper function to list items from the MCP server.
@@ -764,12 +709,12 @@ ERROR-CALLBACK is a function to call on error."
 CONNECTION is the MCP connection object.
 NAME is the name of the tool to call.
 ARGGUMENTS is a list of arguments to pass to the tool."
-  (jsonrpc-request connection
-                   :tools/call
-                   (list :name name
-                         :arguments (if arguments
-                                        arguments
-                                      #s(hash-table)))))
+  (mcp--request-with-input connection
+                           :tools/call
+                           (list :name name
+                                 :arguments (if arguments
+                                                arguments
+                                              #s(hash-table)))))
 
 (defun mcp-async-call-tool (connection name arguments callback error-callback)
   "Async Call a tool on the remote CONNECTION with NAME and ARGUMENTS.
@@ -779,19 +724,14 @@ NAME is the name of the tool to call.
 ARGUMENTS is a list of arguments to pass to the tool.
 CALLBACK is a function to call on success.
 ERROR-CALLBACK is a function to call on error."
-  (jsonrpc-async-request connection
-                         :tools/call
-                         (list :name name
-                               :arguments (if arguments
-                                              arguments
-                                            #s(hash-table)))
-                         :timeout (mcp--timeout connection)
-                         :success-fn
-                         (lambda (res)
-                           (funcall callback res))
-                         :error-fn
-                         (jsonrpc-lambda (&key code message _data)
-                           (funcall error-callback code message))))
+  (mcp--request-with-input-async connection
+                                 :tools/call
+                                 (list :name name
+                                       :arguments (if arguments
+                                                      arguments
+                                                    #s(hash-table)))
+                                 callback
+                                 error-callback))
 
 (defun mcp-async-list-prompts (connection &optional callback error-callback)
   "Get list of prompts from the MCP server using the provided CONNECTION.
@@ -811,12 +751,12 @@ ERROR-CALLBACK is a function to call on error."
 CONNECTION is the MCP connection object.
 NAME is the name of the prompt to call.
 ARGGUMENTS is a list of arguments to pass to the prompt"
-  (jsonrpc-request connection
-                   :prompts/get
-                   (list :name name
-                         :arguments (if arguments
-                                        arguments
-                                      #s(hash-table)))))
+  (mcp--request-with-input connection
+                           :prompts/get
+                           (list :name name
+                                 :arguments (if arguments
+                                                arguments
+                                              #s(hash-table)))))
 
 (defun mcp-async-get-prompt (connection name arguments callback error-callback)
   "Async Call a prompt on the remote CONNECTION with NAME and ARGUMENTS.
@@ -826,19 +766,14 @@ NAME is the name of the prompt to call.
 ARGUMENTS is a list of arguments to pass to the prompt.
 CALLBACK is a function to call on successful response.
 ERROR-CALLBACK is a function to call on error."
-  (jsonrpc-async-request connection
-                         :prompts/get
-                         (list :name name
-                               :arguments (if arguments
-                                              arguments
-                                            #s(hash-table)))
-                         :timeout (mcp--timeout connection)
-                         :success-fn
-                         (lambda (res)
-                           (funcall callback res))
-                         :error-fn
-                         (jsonrpc-lambda (&key code message _data)
-                           (funcall error-callback code message))))
+  (mcp--request-with-input-async connection
+                                 :prompts/get
+                                 (list :name name
+                                       :arguments (if arguments
+                                                      arguments
+                                                    #s(hash-table)))
+                                 callback
+                                 error-callback))
 
 (defun mcp-async-list-resources (connection &optional callback error-callback)
   "Get list of resources from the MCP server using the provided CONNECTION.
@@ -857,9 +792,9 @@ ERROR-CALLBACK is a function to call on error."
 
 CONNECTION is the MCP connection object.
 URI is the uri of the resource to call."
-  (jsonrpc-request connection
-                   :resources/read
-                   (list :uri uri)))
+  (mcp--request-with-input connection
+                           :resources/read
+                           (list :uri uri)))
 
 (defun mcp-async-read-resource (connection uri &optional callback error-callback)
   "Call a resource on the remote CONNECTION with URI.
@@ -872,16 +807,11 @@ ERROR-CALLBACK is a function to call with the error code and message on failure.
 This function asynchronously reads a resource from the remote connection
 using the specified URI. The result is passed to CALLBACK if the request
 succeeds, or ERROR-CALLBACK if it fails."
-  (jsonrpc-async-request connection
-                         :resources/read
-                         (list :uri uri)
-                         :timeout (mcp--timeout connection)
-                         :success-fn
-                         (lambda (res)
-                           (funcall callback res))
-                         :error-fn
-                         (jsonrpc-lambda (&key code message _data)
-                           (funcall error-callback code message))))
+  (mcp--request-with-input-async connection
+                                 :resources/read
+                                 (list :uri uri)
+                                 callback
+                                 error-callback))
 
 (defun mcp-async-list-resource-templates (connection &optional callback error-callback)
   "Get list of resource templates from the MCP server using the CONNECTION.
@@ -905,15 +835,10 @@ Each root can be either:
 - A plist with :uri and :name
   (e.g., (:uri \"file:///home/user/project\" :name \"Project\"))
 
-After setting roots, sends a notification to the server that roots
-have changed."
+The list stays local until a server asks for it, which the modern
+protocol does through a multi round-trip request."
   (when-let* ((connection (gethash name mcp-server-connections)))
-    (condition-case err
-        (progn
-          (setf (mcp--roots connection) roots)
-          (mcp-notify connection :notifications/roots/list_changed))
-      (error
-       (message "Warning: Could not set roots for %s: %s. Server may need to be restarted." name err)))))
+    (setf (mcp--roots connection) roots)))
 
 (defun mcp-add-root (name root)
   "Add a ROOT to MCP server NAME.
@@ -924,16 +849,11 @@ ROOT can be either:
 - A plist with :uri and :name
   (e.g., (:uri \"file:///home/user/project\" :name \"Project\"))
 
-After adding the root, sends a notification to the server that roots
-have changed."
+The list stays local until a server asks for it."
   (when-let* ((connection (gethash name mcp-server-connections)))
-    (condition-case err
-        (let ((current-roots (mcp--roots connection)))
-          (unless (member root current-roots)
-            (setf (mcp--roots connection) (append current-roots (list root)))
-            (mcp-notify connection :notifications/roots/list_changed)))
-      (error
-       (message "Warning: Could not add root to %s: %s. Server may need to be restarted." name err)))))
+    (let ((current-roots (mcp--roots connection)))
+      (unless (member root current-roots)
+        (setf (mcp--roots connection) (append current-roots (list root)))))))
 
 (defun mcp-remove-root (name root)
   "Remove ROOT from MCP server NAME.
@@ -941,16 +861,10 @@ have changed."
 NAME is the server name (string).
 ROOT is the root to remove (string path or plist).
 
-After removing the root, sends a notification to the server that roots
-have changed."
+The list stays local until a server asks for it."
   (when-let* ((connection (gethash name mcp-server-connections)))
-    (condition-case err
-        (progn
-          (setf (mcp--roots connection)
-                (cl-remove root (mcp--roots connection) :test #'equal))
-          (mcp-notify connection :notifications/roots/list_changed))
-      (error
-       (message "Warning: Could not remove root from %s: %s. Server may need to be restarted." name err)))))
+    (setf (mcp--roots connection)
+          (cl-remove root (mcp--roots connection) :test #'equal))))
 
 (defun mcp-get-roots (name)
   "Get the current roots for MCP server NAME.
