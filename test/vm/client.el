@@ -103,6 +103,11 @@
     (mcp-connect-server name
                         :url url
                         :roots roots
+                        ;; One extension with a scalar and an array setting.
+                        ;; The fake server compares the serialized shape, which
+                        ;; the ERT suite cannot see.
+                        :client-extensions
+                        '(:acme/scan (:revision "1" :globs ["*.el"]))
                         :initial-callback
                         (lambda (connection)
                           (setf (plist-get state :connected) connection))

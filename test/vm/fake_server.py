@@ -24,6 +24,11 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROTOCOL_VERSION = "2026-07-28"
+# The extension block the client under test sends on every request.  A
+# setting that holds an array must arrive as a JSON array, so the scalar
+# and the array in one object catch a serializer that renders a list as a
+# JSON object.
+EXPECTED_EXTENSIONS = {"acme/scan": {"revision": "1", "globs": ["*.el"]}}
 HEADER_PREFIX = "=?base64?"
 HEADER_SUFFIX = "?="
 LIST_TTL_MS = 60000
@@ -121,6 +126,12 @@ def check_request(state, method, params, headers):
         state.violation("missing-protocol-version-meta", method)
     if "io.modelcontextprotocol/clientCapabilities" not in meta:
         state.violation("missing-client-capabilities-meta", method)
+    capabilities = meta.get("io.modelcontextprotocol/clientCapabilities") or {}
+    extensions = capabilities.get("extensions")
+    if extensions is not None and extensions != EXPECTED_EXTENSIONS:
+        state.violation(
+            "bad-client-extensions", json.dumps(extensions, sort_keys=True)
+        )
     if headers is None:
         return
     if headers.get("MCP-Protocol-Version") != PROTOCOL_VERSION:

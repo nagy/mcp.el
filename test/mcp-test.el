@@ -40,50 +40,164 @@
   (cl-loop for (k _v) on plist by #'cddr
            count (equal k key)))
 
+(defmacro mcp-test--with-connection (binding &rest body)
+  "Bind BINDING to a connection that runs no process, then run BODY.
+A pipe process satisfies the transport slots without starting a program,
+so the metadata tests keep their no-subprocess promise."
+  (declare (indent 1))
+  `(let* ((process (make-pipe-process :name "mcp-test" :noquery t))
+          (,binding (make-instance 'mcp-stdio-process-connection
+                                   :name "mcp-test"
+                                   :process process)))
+     (unwind-protect (progn ,@body)
+       (delete-process process))))
+
 ;;;; Request metadata
 
 (ert-deftest mcp-test-request-params-empty ()
   "A request without parameters still carries the protocol metadata."
-  (let ((json (mcp-test--json (mcp--request-params nil))))
-    (should (string-match-p
-             "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"" json))
-    (should (string-match-p
-             "\"io.modelcontextprotocol/clientCapabilities\":{\"roots\":{}}" json))
-    (should (string-match-p "\"name\":\"mcp-emacs\"" json))))
+  (mcp-test--with-connection connection
+    (let ((json (mcp-test--json (mcp--request-params connection nil))))
+      (should (string-match-p
+               "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"" json))
+      (should (string-match-p
+               "\"io.modelcontextprotocol/clientCapabilities\":{\"roots\":{}}" json))
+      (should (string-match-p "\"name\":\"mcp-emacs\"" json)))))
 
 (ert-deftest mcp-test-request-params-plist ()
   "Caller parameters survive next to the metadata."
-  (let ((params (mcp--request-params (list :name "search"
-                                           :arguments (list :q "emacs")))))
-    (should (equal (plist-get params :name) "search"))
-    (should (equal (plist-get params :arguments) (list :q "emacs")))
-    (should (plist-get params :_meta))))
+  (mcp-test--with-connection connection
+    (let ((params (mcp--request-params connection
+                                      (list :name "search"
+                                            :arguments (list :q "emacs")))))
+      (should (equal (plist-get params :name) "search"))
+      (should (equal (plist-get params :arguments) (list :q "emacs")))
+      (should (plist-get params :_meta)))))
 
 (ert-deftest mcp-test-request-params-hash-table ()
   "Hash table parameters convert to a plist before the merge."
-  (let ((table (make-hash-table :test #'equal)))
-    (puthash :uri "file:///tmp/x" table)
-    (let ((params (mcp--request-params table)))
-      (should (equal (plist-get params :uri) "file:///tmp/x"))
-      (should (plist-get params :_meta)))))
+  (mcp-test--with-connection connection
+    (let ((table (make-hash-table :test #'equal)))
+      (puthash :uri "file:///tmp/x" table)
+      (let ((params (mcp--request-params connection table)))
+        (should (equal (plist-get params :uri) "file:///tmp/x"))
+        (should (plist-get params :_meta))))))
+
+(ert-deftest mcp-test-request-meta-declares-client-extensions ()
+  "A declared extension becomes client capability on every request."
+  (mcp-test--with-connection
+      connection
+    (setf (mcp--client-extensions connection)
+          '(:dev.nagy/treestate (:revision "1")))
+    (let* ((params (mcp--request-params connection nil))
+           (meta (plist-get params :_meta))
+           (capabilities (plist-get meta :io.modelcontextprotocol/clientCapabilities))
+           (extensions (gethash "extensions" capabilities))
+           (settings (gethash "dev.nagy/treestate" extensions)))
+      (should (hash-table-p extensions))
+      (should (equal (plist-get settings :revision) "1")))))
+
+(ert-deftest mcp-test-request-meta-without-client-extensions ()
+  "No configured extension leaves the `extensions' member out."
+  (mcp-test--with-connection connection
+    (let ((capabilities
+           (plist-get (mcp--request-meta connection)
+                      :io.modelcontextprotocol/clientCapabilities)))
+      (should (hash-table-p capabilities))
+      (should-not (gethash "extensions" capabilities)))))
+
+(ert-deftest mcp-test-extension-id ()
+  "An extension identifier serializes the same as a string, symbol or keyword."
+  (should (equal (mcp--extension-id "dev.nagy/treestate") "dev.nagy/treestate"))
+  (should (equal (mcp--extension-id :dev.nagy/treestate) "dev.nagy/treestate"))
+  (should (equal (mcp--extension-id 'dev.nagy/treestate) "dev.nagy/treestate")))
 
 (ert-deftest mcp-test-request-meta-keeps-caller-keys ()
   "Unknown caller metadata survives, reserved keys do not duplicate."
-  (let ((meta (mcp--request-meta
-               (list :progressToken 7
-                     :io.modelcontextprotocol/protocolVersion "1999-01-01"))))
-    (should (equal (plist-get meta :progressToken) 7))
-    (should (equal (plist-get meta :io.modelcontextprotocol/protocolVersion)
-                   "2026-07-28"))
-    (should (= 1 (mcp-test--count-key
-                  :io.modelcontextprotocol/protocolVersion meta)))))
+  (mcp-test--with-connection connection
+    (let ((meta (mcp--request-meta
+                 connection
+                 (list :progressToken 7
+                       :io.modelcontextprotocol/protocolVersion "1999-01-01"))))
+      (should (equal (plist-get meta :progressToken) 7))
+      (should (equal (plist-get meta :io.modelcontextprotocol/protocolVersion)
+                     "2026-07-28"))
+      (should (= 1 (mcp-test--count-key
+                    :io.modelcontextprotocol/protocolVersion meta))))))
 
 (ert-deftest mcp-test-request-meta-declares-roots ()
   "The client advertises the only capability it can answer: roots."
-  (let* ((meta (mcp--request-meta))
-         (capabilities (plist-get meta :io.modelcontextprotocol/clientCapabilities)))
-    (should (hash-table-p capabilities))
-    (should (hash-table-p (gethash "roots" capabilities)))))
+  (mcp-test--with-connection connection
+    (let* ((meta (mcp--request-meta connection))
+           (capabilities (plist-get meta :io.modelcontextprotocol/clientCapabilities)))
+      (should (hash-table-p capabilities))
+      (should (hash-table-p (gethash "roots" capabilities))))))
+
+;;;; Notification functions
+
+(ert-deftest mcp-test-notification-functions-see-every-notification ()
+  "A registered function receives the method and params, and claims them."
+  (mcp-test--with-connection connection
+    (let (seen)
+      (setf (mcp--notification-functions connection)
+            (list (lambda (_connection method params)
+                    (push (list method params) seen)
+                    t)))
+      (should (mcp--run-notification-functions
+               connection 'notifications/treestate/changed '(:listenId 7)))
+      (should (equal seen '((notifications/treestate/changed (:listenId 7))))))))
+
+(ert-deftest mcp-test-notification-functions-can-decline ()
+  "A function that answers nil does not claim the notification."
+  (mcp-test--with-connection connection
+    (setf (mcp--notification-functions connection)
+          (list (lambda (_connection _method _params) nil)))
+    (should-not (mcp--run-notification-functions
+                 connection 'notifications/message nil))))
+
+(defmacro mcp-test--messages (&rest body)
+  "Answer the messages that BODY emits, newest first.
+The echo area is stubbed out, so the dispatcher tests do not print."
+  (declare (indent 0))
+  `(let ((messages nil))
+     (cl-letf (((symbol-function 'message)
+                (lambda (format-string &rest arguments)
+                  (push (apply #'format format-string arguments) messages))))
+       ,@body)
+     messages))
+
+(ert-deftest mcp-test-notification-dispatcher-quiets-a-claimed-method ()
+  "A claiming function suppresses the unknown-method fallback message."
+  (mcp-test--with-connection connection
+    (setf (mcp--notification-functions connection)
+          (list (lambda (_connection method _params)
+                  (equal method 'notifications/acme/ping))))
+    (should-not (mcp-test--messages
+                 (mcp-notification-dispatcher
+                  connection "srv" 'notifications/acme/ping nil)))))
+
+(ert-deftest mcp-test-notification-dispatcher-reports-a-declined-method ()
+  "A method that no function claims still reaches the fallback message."
+  (mcp-test--with-connection connection
+    (setf (mcp--notification-functions connection)
+          (list (lambda (_connection _method _params) nil)))
+    (let ((messages (mcp-test--messages
+                     (mcp-notification-dispatcher
+                      connection "srv" 'notifications/acme/ping nil))))
+      (should (= 1 (length messages)))
+      (should (string-match-p "Received notification" (car messages))))))
+
+(ert-deftest mcp-test-notification-dispatcher-survives-a-failing-function ()
+  "A consumer that signals is reported and does not stop the dispatcher."
+  (mcp-test--with-connection connection
+    (setf (mcp--notification-functions connection)
+          (list (lambda (_connection _method _params) (error "boom"))))
+    (cl-letf (((symbol-function 'display-warning) (lambda (&rest _) nil)))
+      ;; The built-in branch for `notifications/message' still ran.
+      (should (= 1 (length (mcp-test--messages
+                            (mcp-notification-dispatcher
+                             connection "srv" 'notifications/message
+                             (list :level "info" :data "x")))))))))
 
 ;;;; HTTP response readers
 

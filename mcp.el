@@ -106,46 +106,76 @@ version it answered with.  METHOD names the refused request."
                  :message (format "server %s sent %s, which this protocol revision does not allow"
                                   name method)))
 
+(defun mcp--run-notification-functions (connection method params)
+  "Call the consumer notification functions of CONNECTION.
+METHOD and PARAMS are the notification.  Answer non-nil when at least
+one function claimed it, which keeps the fallback message quiet for a
+method that belongs to an extension rather than to MCP itself.
+
+A function that signals is reported and skipped, so a bug in one
+consumer cannot keep the built-in handling of the same notification
+from running."
+  (let ((claimed nil))
+    (dolist (function (mcp--notification-functions connection))
+      (condition-case error
+          (when (funcall function connection method params)
+            (setq claimed t))
+        (error
+         (display-warning
+          'mcp
+          (format "Notification function %S failed on %s: %s"
+                  function method (error-message-string error))
+          :warning))))
+    claimed))
+
 (defun mcp-notification-dispatcher (connection name method params)
   "Handle notifications from MCP server.
 CONNECTION is the JSON-RPC connection object. NAME identifies the
 server. METHOD is the notification name. PARAMS contains the
-notification data."
-  (pcase method
-    ((or 'notifications/tools/list_changed
-         'notifications/prompts/list_changed
-         'notifications/resources/list_changed)
-     (when-let* ((connection (gethash name mcp-server-connections)))
-       ;; The notification is an invalidation signal: drop the cached list
-       ;; and reload, so a hub buffer does not keep showing stale entries.
-       (pcase method
-         ('notifications/tools/list_changed
-          (remhash :tools/list (mcp--list-cache connection))
-          (mcp-async-list-tools connection (mcp--tools-callback connection)))
-         ('notifications/prompts/list_changed
-          (remhash :prompts/list (mcp--list-cache connection))
-          (mcp-async-list-prompts connection (mcp--prompts-callback connection)))
-         ('notifications/resources/list_changed
-          (remhash :resources/list (mcp--list-cache connection))
-          (remhash :resources/templates/list (mcp--list-cache connection))
-          (mcp-async-list-resources connection (mcp--resources-callback connection))
-          (mcp-async-list-resource-templates connection
-                                             (mcp--resources-templates-callback connection))))))
-    ('notifications/message
-     (cond ((or (plist-member (mcp--capabilities connection) :logging)
-                (and (plist-member params :level)
-                     (plist-member params :data)))
-            (cl-destructuring-bind (&key level data &allow-other-keys) params
-              (let ((logger (plist-get params :logger)))
-                (message "[mcp][%s][%s]%s: %s"
-                         name
-                         level
-                         (if logger
-                             (format "[%s]" logger)
-                           "")
-                         data))))))
-    (_
-     (message "%s Received notification: method=%s, params=%s" name method params))))
+notification data.
+
+A consumer that registered `:notification-functions' on CONNECTION sees
+every notification first, including this revision's own methods, so an
+extension can route `notifications/<vendor>/*' without patching this
+function."
+  (let ((claimed (mcp--run-notification-functions connection method params)))
+    (pcase method
+      ((or 'notifications/tools/list_changed
+           'notifications/prompts/list_changed
+           'notifications/resources/list_changed)
+       (when-let* ((connection (gethash name mcp-server-connections)))
+         ;; The notification is an invalidation signal: drop the cached list
+         ;; and reload, so a hub buffer does not keep showing stale entries.
+         (pcase method
+           ('notifications/tools/list_changed
+            (remhash :tools/list (mcp--list-cache connection))
+            (mcp-async-list-tools connection (mcp--tools-callback connection)))
+           ('notifications/prompts/list_changed
+            (remhash :prompts/list (mcp--list-cache connection))
+            (mcp-async-list-prompts connection (mcp--prompts-callback connection)))
+           ('notifications/resources/list_changed
+            (remhash :resources/list (mcp--list-cache connection))
+            (remhash :resources/templates/list (mcp--list-cache connection))
+            (mcp-async-list-resources connection (mcp--resources-callback connection))
+            (mcp-async-list-resource-templates connection
+                                               (mcp--resources-templates-callback connection))))))
+      ('notifications/message
+       (cond ((or (plist-member (mcp--capabilities connection) :logging)
+                  (and (plist-member params :level)
+                       (plist-member params :data)))
+              (cl-destructuring-bind (&key level data &allow-other-keys) params
+                (let ((logger (plist-get params :logger)))
+                  (message "[mcp][%s][%s]%s: %s"
+                           name
+                           level
+                           (if logger
+                               (format "[%s]" logger)
+                             "")
+                           data))))))
+      (_
+       (unless claimed
+         (message "%s Received notification: method=%s, params=%s"
+                  name method params))))))
 
 (defun mcp-on-shutdown (name)
   "When NAME mcp server shutdown."
@@ -301,7 +331,7 @@ SYNCP selects the synchronous request path."
 
 ;;;###autoload
 (cl-defun mcp-connect-server (name &key command args url env token headers roots
-                                   timeout
+                                   timeout client-extensions notification-functions
                                    initial-callback tools-callback prompts-callback
                                    resources-callback resources-templates-callback
                                    error-callback syncp)
@@ -329,6 +359,24 @@ Roots define filesystem boundaries that the server can access.
 
 TIMEOUT is the timeout in seconds for jsonrpc async requests.
 Defaults to `jsonrpc-default-request-timeout' when nil.
+
+CLIENT-EXTENSIONS is a plist of extension identifier to settings
+plist, such as `(:dev.nagy/treestate (:revision \"1\"))'.  It rides the
+`clientCapabilities' of every request, so the server can check the
+extension before the client calls its methods.  The settings follow
+`json-serialize': a vector becomes a JSON array and a list becomes an
+object, so an array setting must be written as a vector, e.g.
+`(:globs [\"*.el\"])'.  The identifier may be a string, a symbol or a
+keyword; the plist is read pair by pair, not with `plist-get'.  The
+caller still has to verify the server side of the negotiation in
+INITIAL-CALLBACK, through `mcp--capabilities'.
+
+NOTIFICATION-FUNCTIONS is a list of functions called with the
+connection, the method symbol and the params of every notification,
+before the built-in MCP handling.  A function that answers non-nil
+claims the notification, and one that signals is reported and skipped,
+so the built-in handling runs either way.  This is how an extension
+receives its own `notifications/<vendor>/*' methods.
 
 INITIAL-CALLBACK is a function called when the server completes
 the connection.
@@ -394,6 +442,8 @@ in the `mcp-server-connections` hash table for future reference."
                                  :process ,process
                                  :roots ,roots
                                  :timeout ,(or timeout jsonrpc-default-request-timeout)
+                                 :client-extensions ,client-extensions
+                                 :notification-functions ,notification-functions
                                  :events-buffer-config (:size ,mcp-log-size)
                                  :request-dispatcher ,(lambda (_ method params)
                                                         (funcall #'mcp--reject-server-request

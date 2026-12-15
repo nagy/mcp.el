@@ -70,9 +70,29 @@ overwrite each other. `mcp--http-streams` maps a connection to an id table, and
 `mcp--list-cache` is created per instance. A class `:initform` holding a hash
 table is evaluated once and shared by every instance.
 
+### Extensions
+
+An MCP extension is declared per connection, never globally: `:client-extensions`
+is a plist of extension identifier to settings plist and rides
+`clientCapabilities` of every request on that connection. The consumer still
+verifies the server side in `initial-callback` by reading `mcp--capabilities`;
+the transport only declares, it never negotiates. The settings go through
+`json-serialize` untouched, so a vector is a JSON array and a list is a JSON
+object: an array setting must be a vector, or the first request fails.
+
+`:notification-functions` is the extension's receive side: each function sees
+the connection, the method symbol and the params of every notification before
+the built-in MCP handling. A function that answers non-nil claims the
+notification, which suppresses the `Received notification` fallback message. A
+function that signals is reported with `display-warning` and skipped, so the
+built-in `notifications/*` handling runs either way and a buggy consumer cannot
+hide a list invalidation from the hub.
+
 ## Rules
 
 - Never relax `byte-compile-error-on-warn`. A relaxed gate ships the defect.
+- An extension identifier is compared as a string, so accept a string, a symbol
+  or a keyword through `mcp--extension-id` instead of assuming a keyword.
 - Change a transport, a header or a retry, and run the network VM test. The ERT
   suite stubs the transport and cannot see a wire-level regression.
 - Insert the response text into the process buffer from a `:filter`. `plz` parses

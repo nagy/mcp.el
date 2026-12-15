@@ -159,6 +159,32 @@ Roots can also be specified as plists with additional metadata:
                       :roots '((:uri "file:///home/user/project" :name "My Project")
                                "/home/user/downloads"))
 #+end_src
+*** Declare an extension and receive its notifications.
+A server that implements an MCP extension advertises it in
+=server/discover=.  Name the extension once and every request carries it, so
+the server can refuse a client that does not speak it:
+#+begin_src elisp
+  (mcp-connect-server "my-server"
+                      :command "my-server"
+                      :client-extensions
+                      '(:acme/scan (:revision "1" :globs ["*.el"])))
+#+end_src
+The settings follow =json-serialize=, so a vector is a JSON array and a list
+is a JSON object: an array setting must be written as a vector.
+
+The extension's own notifications reach your function before the built-in
+handling.  Answer non-nil to claim the method, which also quiets the
+=Received notification= fallback; a function that signals is reported and
+skipped, so the built-in handling still runs:
+#+begin_src elisp
+  (mcp-connect-server "my-server"
+                      :command "my-server"
+                      :notification-functions
+                      (list (lambda (_connection method params)
+                              (when (eq method 'notifications/acme/scanned)
+                                (message "scanned %s" (plist-get params :path))
+                                t))))
+#+end_src
 *** Define the use of tools.
 The current text is being tested using the [[https://github.com/karthink/gptel/issues/514][gptel tool]] branch.Use =mcp-make-text-tool= to create standard tool call data ([[https://github.com/ahyatt/llm/discussions/124][Discussions]]).It is recommended to create tools within the tools-callback or wait for the mcp connect server to complete.
 #+begin_src elisp

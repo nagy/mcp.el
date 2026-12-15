@@ -96,7 +96,27 @@ shared by every connection.")
     :initform nil
     :accessor mcp--timeout
     :documentation "Timeout in seconds for jsonrpc async requests.
-When nil, uses `jsonrpc-default-request-timeout'."))
+When nil, uses `jsonrpc-default-request-timeout'.")
+   (-client-extensions
+    :initarg :client-extensions
+    :initform nil
+    :accessor mcp--client-extensions
+    :documentation "MCP extensions this client declares, as a plist.
+Each pair names an extension identifier and its settings plist, for
+example `(:dev.nagy/treestate (:revision \"1\"))'.  The value rides
+`clientCapabilities' of every request, so a server can refuse an
+extension it does not know before the client calls one of its
+methods.")
+   (-notification-functions
+    :initarg :notification-functions
+    :initform nil
+    :accessor mcp--notification-functions
+    :documentation "Functions that observe every notification of this connection.
+Each function is called with the connection, the method symbol and
+the params plist, before the built-in handling runs.  A function
+that answers non-nil claims the notification, which suppresses the
+`Received notification' fallback message for a method the built-in
+dispatcher does not know."))
   :documentation "A MCP connection over an Emacs process.")
 
 (defclass mcp-http-process-connection (mcp-process-connection)
@@ -238,17 +258,41 @@ single representation."
         ((listp params) params)
         (t (error "Unsupported JSON-RPC params: %S" params))))
 
-(defun mcp--request-meta (&optional caller-meta)
-  "Return the `_meta' plist for a request.
+(defun mcp--extension-id (identifier)
+  "Return extension IDENTIFIER as the string a JSON object key needs.
+IDENTIFIER is a string, a symbol or a keyword, because a caller may
+write `dev.nagy/treestate', `:dev.nagy/treestate' or a quoted symbol."
+  (cond ((stringp identifier) identifier)
+        ((keywordp identifier) (substring (symbol-name identifier) 1))
+        ((symbolp identifier) (symbol-name identifier))
+        (t (error "Unsupported extension identifier: %S" identifier))))
+
+(defun mcp--client-extension-capabilities (extensions)
+  "Return EXTENSIONS as the `extensions' member of client capabilities.
+EXTENSIONS is the `mcp--client-extensions' plist of a connection, which
+may be nil.  A nil answer means the request carries no `extensions'
+member at all, which is what a server that knows no extension expects."
+  (when extensions
+    (let ((table (make-hash-table :test #'equal)))
+      (cl-loop for (identifier settings) on extensions by #'cddr
+               do (puthash (mcp--extension-id identifier) settings table))
+      table)))
+
+(defun mcp--request-meta (connection &optional caller-meta)
+  "Return the `_meta' plist for a request on CONNECTION.
 CALLER-META holds extra keys the caller wants to attach, such as a
 `progressToken'.  Its unknown keys survive.  Reserved keys come from
 this client only."
-  (let ((caller (mcp--params-to-plist caller-meta))
-        ;; Capabilities are objects, so empty ones serialize as {} rather
-        ;; than null.  The client answers `roots/list' during a multi
-        ;; round-trip request, which is the only capability it declares.
-        (capabilities (make-hash-table :test #'equal)))
+  (let* ((caller (mcp--params-to-plist caller-meta))
+         ;; Capabilities are objects, so empty ones serialize as {} rather
+         ;; than null.  The client answers `roots/list' during a multi
+         ;; round-trip request, which is the only capability it declares.
+         (capabilities (make-hash-table :test #'equal))
+         (extensions (mcp--client-extension-capabilities
+                      (mcp--client-extensions connection))))
     (puthash "roots" (make-hash-table :test #'equal) capabilities)
+    (when extensions
+      (puthash "extensions" extensions capabilities))
     (append
      (cl-loop for (key value) on caller by #'cddr
               unless (memq key mcp--meta-reserved-keys)
@@ -257,14 +301,16 @@ this client only."
            :io.modelcontextprotocol/clientCapabilities capabilities
            :io.modelcontextprotocol/clientInfo (copy-sequence mcp--client-info)))))
 
-(defun mcp--request-params (params)
-  "Return PARAMS as a plist with per-request protocol metadata added."
+(defun mcp--request-params (connection params)
+  "Return PARAMS as a plist with per-request protocol metadata added.
+CONNECTION supplies the client capabilities, including the extensions
+it declares."
   (let* ((params (mcp--params-to-plist params))
          (meta (plist-get params :_meta))
          (body (cl-loop for (key value) on params by #'cddr
                         unless (eq key :_meta)
                         append (list key value))))
-    (append body (list :_meta (mcp--request-meta meta)))))
+    (append body (list :_meta (mcp--request-meta connection meta)))))
 
 ;;; HTTP responses
 
@@ -790,7 +836,9 @@ The message is sent differently based on connection type:
          ;; identity.  Replies and notifications stay untouched: the protocol
          ;; defines the metadata for requests only.
          (args (if (eq kind 'request)
-                   (plist-put args :params (mcp--request-params (plist-get args :params)))
+                   (plist-put args :params
+                              (mcp--request-params connection
+                                                   (plist-get args :params)))
                  args))
          (converted (jsonrpc-convert-to-endpoint connection args kind))
          (json (json-serialize converted
