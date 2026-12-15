@@ -4,7 +4,7 @@
 
 ;; Author: lizqwer scott <lizqwerscott@gmail.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "30.1") (jsonrpc "1.0.25"))
+;; Package-Requires: ((emacs "30.1") (jsonrpc "1.0.25") (plz "0.9"))
 ;; Keywords: tools
 ;; URL: https://github.com/lizqwerscott/mcp.el
 
@@ -441,6 +441,8 @@ from `mcp-server-connections'. If no server with the given NAME is found,
 a message will be displayed indicating that the server is not running."
   (if-let* ((connection (gethash name mcp-server-connections)))
       (progn
+        (when (eq (mcp--connection-type connection) 'http)
+          (mcp--http-cancel-streams connection))
         (mcp--kill-process connection)
         (ignore-errors
           (jsonrpc-shutdown connection))
@@ -496,7 +498,7 @@ Returns the text, the JSON string, or nil when the result carries
 neither."
   (when (mcp--input-required-p res)
     (signal 'mcp-input-required
-            "tool call returned an interim result that asked for input"))
+            (list "tool call returned an interim result that asked for input")))
   (let ((text (string-join
                (cl-remove-if #'null
                              (mapcar (lambda (content)
@@ -535,6 +537,38 @@ Returns a plist of argument names and values ready for tool invocation."
                       (append args
                               (when (> need-length 0)
                                 (make-list need-length nil)))))))
+
+;;; Cancellation
+
+(defun mcp--report-cancelled (connection request-id reason)
+  "Resolve REQUEST-ID on CONNECTION with a cancellation error.
+REASON explains the cancellation."
+  (jsonrpc-connection-receive
+   connection
+   (list :jsonrpc "2.0"
+         :id request-id
+         :error (list :code mcp--cancelled-code
+                      :message (or reason "request cancelled")))))
+
+;;;###autoload
+(defun mcp-cancel-request (connection request-id &optional reason)
+  "Cancel the in-flight request REQUEST-ID on CONNECTION.
+REASON is an optional human-readable explanation.
+
+Over stdio this sends notifications/cancelled.  Over Streamable HTTP it
+closes the response stream, because that transport withdraws a request by
+ending the stream.  Either way the caller receives a cancellation error.
+
+A cancelled tool call may still have run on the server: this revision
+gives the client no way to find out, and a broken stream loses the
+request for good.  Do not retry a call that changes state without asking
+the user first."
+  (if (eq (mcp--connection-type connection) 'http)
+      (mcp--http-cancel connection request-id)
+    (mcp-notify connection :notifications/cancelled
+                (list :requestId request-id
+                      :reason (or reason "cancelled by user"))))
+  (mcp--report-cancelled connection request-id reason))
 
 ;;; Multi round-trip requests
 
@@ -575,8 +609,8 @@ capabilities it never declared."
                      (setq responses (append responses
                                              (list key (mcp--roots-result roots)))))
                     (_ (signal 'mcp-input-required
-                               (format "server asked for %s, which this client cannot provide"
-                                       method))))))
+                               (list (format "server asked for %s, which this client cannot provide"
+                                             method)))))))
     responses))
 
 (defun mcp--mrtr-retry-params (roots params result)
@@ -604,8 +638,9 @@ Return the final complete result."
         (setq round (1+ round))
         (when (> round mcp--mrtr-max-rounds)
           (signal 'mcp-input-required
-                  (format "%s asked for input %d times" method round)))
-        (setq params (mcp--mrtr-retry-params (mcp--roots connection) params result))))))
+                  (list (format "%s asked for input %d times" method round))))
+        (setq params (mcp--mrtr-retry-params (mcp--roots connection)
+                                             params result))))))
 
 (defun mcp--request-with-input-async (connection method params callback error-callback)
   "Send METHOD to CONNECTION with PARAMS asynchronously.
@@ -622,9 +657,10 @@ a message, including when the requested input cannot be provided."
                      (condition-case err
                          (if (>= round mcp--mrtr-max-rounds)
                              (signal 'mcp-input-required
-                                     (format "%s asked for input %d times"
-                                             method (1+ round)))
-                           (send (mcp--mrtr-retry-params (mcp--roots connection) params result)
+                                     (list (format "%s asked for input %d times"
+                                                   method (1+ round))))
+                           (send (mcp--mrtr-retry-params
+                                  (mcp--roots connection) params result)
                                  (1+ round)))
                        (mcp-input-required
                         (funcall error-callback mcp--input-required-code
@@ -787,6 +823,11 @@ Return the cached or fetched items, or nil when the request failed."
             (funcall callback connection cached-items))
           cached-items)
       (let* ((store (lambda (items ttl-ms)
+                      ;; The streamable HTTP transport must not offer a tool
+                      ;; whose header annotations it cannot honour.
+                      (when (and (equal method :tools/list)
+                                 (eq (mcp--connection-type connection) 'http))
+                        (setq items (mcp--validated-tools items)))
                       (setf (slot-value connection slot-name) items)
                       (mcp--list-cache-put connection method items ttl-ms)
                       (when callback

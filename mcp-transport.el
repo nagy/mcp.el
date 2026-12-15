@@ -30,6 +30,7 @@
 (require 'jsonrpc)
 (require 'cl-lib)
 (require 'url)
+(require 'plz)
 
 (defclass mcp-process-connection (jsonrpc-process-connection)
   ((connection-type
@@ -293,25 +294,393 @@ An empty list means the response carries no message."
     ("text/event-stream" (mcp--sse-payloads body))
     (_ nil)))
 
-(defun mcp--handle-http-response (connection buffer)
-  "Dispatch the JSON-RPC messages of the HTTP response held in BUFFER.
-BUFFER holds the whole response, headers included.  The status code
-decides nothing: a rejected request still carries a JSON-RPC error body
-that the connection must see."
-  (with-current-buffer buffer
-    (goto-char (point-min))
-    (when (search-forward "\n\n" nil t)
-      (let* ((headers (mcp--parse-http-header
-                       (buffer-substring (point-min) (point))))
-             (body (buffer-substring (point) (point-max)))
-             (payloads (mcp--response-payloads
-                        (plist-get headers :content-type)
-                        body)))
-        (dolist (payload payloads)
-          (when (and (stringp payload)
-                     (not (string-empty-p (string-trim payload))))
-            (when-let* ((message (mcp--parse-json-message payload)))
-              (jsonrpc-connection-receive connection message))))))))
+(defun mcp--http-endpoint (connection)
+  "Return the endpoint URL of CONNECTION."
+  (format "%s://%s:%s%s"
+          (if (mcp--tls connection) "https" "http")
+          (mcp--host connection)
+          (mcp--port connection)
+          (mcp--path connection)))
+
+(defun mcp--http-deliver (connection request-id payload)
+  "Hand PAYLOAD to CONNECTION.
+Return non-nil when PAYLOAD answers the request REQUEST-ID."
+  (when (and (stringp payload)
+             (not (string-empty-p (string-trim payload))))
+    (when-let* ((message (mcp--parse-json-message payload)))
+      (jsonrpc-connection-receive connection message)
+      (and request-id (equal (plist-get message :id) request-id)))))
+
+(defvar mcp--http-streams (make-hash-table :test #'equal)
+  "Response streams in flight, keyed by JSON-RPC request id.
+Each value is a plist with :connection, :pending, :phase, :headers,
+:status, :content-type, :delivered and :process.")
+
+(defconst mcp--http-stream-table-limit 256
+  "Stream table size that triggers a sweep of finished entries.")
+
+(defun mcp--http-prune-streams ()
+  "Drop finished entries once the stream table grows past the limit."
+  (when (> (hash-table-count mcp--http-streams)
+           mcp--http-stream-table-limit)
+    (let (finished)
+      (maphash (lambda (key value)
+                 (when (eq value :finished)
+                   (push key finished)))
+               mcp--http-streams)
+      (dolist (key finished)
+        (remhash key mcp--http-streams)))))
+
+(defun mcp--http-consume (connection request-id proc text)
+  "Consume TEXT from the response stream running on PROC.
+Return the updated stream state.  The state starts in a header phase,
+because curl writes the status line and headers first, and moves to a
+body phase once a non-redirect header block arrives."
+  (let* ((state (or (and request-id (gethash request-id mcp--http-streams))
+                    (list :phase 'headers :pending "" :connection connection)))
+         (pending (concat (or (plist-get state :pending) "") text)))
+    (setq state (plist-put state :pending pending))
+    ;; Header blocks: 1xx and 3xx responses carry no message of their own.
+    (while (and (eq (plist-get state :phase) 'headers)
+                (string-match "\r?\n\r?\n" (plist-get state :pending)))
+      (let* ((pending (plist-get state :pending))
+             (raw (substring pending 0 (match-beginning 0)))
+             (rest (substring pending (match-end 0)))
+             (headers (mcp--parse-http-header raw))
+             (status (plist-get headers :response-code)))
+        (setq state (plist-put state :pending rest))
+        (if (and (stringp status) (string-match-p "\\`[13]" status))
+            (setq state (plist-put state :headers nil))
+          (setq state (plist-put state :headers headers))
+          (setq state (plist-put state :status status))
+          (setq state (plist-put state :content-type
+                                 (plist-get headers :content-type)))
+          (setq state (plist-put state :phase 'body)))))
+    ;; Body: server-sent events arrive incrementally, JSON arrives whole.
+    (when (eq (plist-get state :phase) 'body)
+      (let ((kind (car (split-string (or (plist-get state :content-type) "")
+                                     ";" t))))
+        (when (equal kind "text/event-stream")
+          (let* ((pending (plist-get state :pending))
+                 (parts (split-string pending "\r?\n\r?\n"))
+                 (rest (car (last parts))))
+            (dolist (block (butlast parts))
+              (dolist (payload (mcp--sse-payloads block))
+                (when (mcp--http-deliver connection request-id payload)
+                  (setq state (plist-put state :delivered t)))))
+            (setq state (plist-put state :pending rest))))))
+    (setq state (plist-put state :process proc))
+    (when request-id
+      (puthash request-id state mcp--http-streams))
+    state))
+
+(defun mcp--http-report-failure (connection request-id message)
+  "Report MESSAGE as the failure of REQUEST-ID on CONNECTION.
+Without this the request would sit until the JSON-RPC timeout expired,
+because a transport failure produces no response of its own."
+  (when request-id
+    (jsonrpc-connection-receive
+     connection
+     (list :jsonrpc "2.0"
+           :id request-id
+           :error (list :code -32000 :message message)))))
+
+(defun mcp--http-finish (connection request-id)
+  "Flush and close the response stream of REQUEST-ID.
+A nil REQUEST-ID marks a notification, which expects no response."
+  (let ((state (and request-id (gethash request-id mcp--http-streams))))
+    (cond
+     ;; plz reports success, failure and completion separately; only the
+     ;; first of them may act.
+     ((eq state :finished) nil)
+     ((null state)
+      (mcp--http-report-failure connection request-id
+                                (format "no response from %s"
+                                        (mcp--http-endpoint connection))))
+     (t
+      (puthash request-id :finished mcp--http-streams)
+      (let ((pending (plist-get state :pending)))
+        (when (and (stringp pending)
+                   (not (string-empty-p (string-trim pending))))
+          (dolist (payload (mcp--response-payloads
+                            (plist-get state :content-type)
+                            pending))
+            (when (mcp--http-deliver connection request-id payload)
+              (setq state (plist-put state :delivered t)))))
+        (unless (or (plist-get state :delivered) (not request-id))
+          (mcp--http-report-failure
+           connection request-id
+           (format "HTTP %s from %s"
+                   (or (plist-get state :status) "error")
+                   (mcp--http-endpoint connection))))
+        (when-let* ((proc (plist-get state :process)))
+          (when (process-live-p proc)
+            (delete-process proc))
+          (when (buffer-live-p (process-buffer proc))
+            (kill-buffer (process-buffer proc)))))))))
+
+;;; HTTP request headers
+
+;; The transport mirrors parts of the JSON-RPC body into headers so that
+;; intermediaries can route and observe requests without parsing the body.
+;; Values that cannot appear verbatim in a header travel as base64 between
+;; the markers below.
+
+(defconst mcp--header-sentinel-prefix "=?base64?"
+  "Marker that starts a base64-encoded header value.")
+
+(defconst mcp--header-sentinel-suffix "?="
+  "Marker that ends a base64-encoded header value.")
+
+(defconst mcp--methods-with-name '("tools/call" "prompts/get" "resources/read")
+  "Requests whose body carries a name or URI that mirrors into Mcp-Name.")
+
+(defun mcp--header-value (value)
+  "Return VALUE encoded for an MCP request header.
+Only visible ASCII, space and tab may appear verbatim.  Anything else,
+and any value that looks like the marker syntax itself, travels as
+base64 of its UTF-8 bytes."
+  (let ((string (format "%s" value)))
+    (if (or (string-match-p "[^\t !-~]" string)
+            (and (string-prefix-p mcp--header-sentinel-prefix string)
+                 (string-suffix-p mcp--header-sentinel-suffix string)))
+        (format "%s%s%s"
+                mcp--header-sentinel-prefix
+                (base64-encode-string (encode-coding-string string 'utf-8) t)
+                mcp--header-sentinel-suffix)
+      string)))
+
+;;; Tool parameters mirrored into headers
+
+;; A server may mark tool parameters with x-mcp-header, and the client must
+;; then send those argument values as Mcp-Param-{name} headers.  A tool whose
+;; annotations break the rules must not appear in tools/list at all.
+
+(define-error 'mcp-invalid-tool "MCP tool definition rejected")
+
+(defun mcp--valid-header-name-p (name)
+  "Return non-nil when NAME is an HTTP field-name token.
+Token characters come from RFC 9110 section 5.1."
+  (and (stringp name)
+       (not (string-empty-p name))
+       (let ((start (string-match "[!#$%&'*+.^_`|~0-9A-Za-z-]+" name)))
+         (and (eq start 0)
+              (= (match-end 0) (length name))))))
+
+(defconst mcp--header-integer-limit 9007199254740991
+  "Largest integer JavaScript represents exactly.")
+
+(defun mcp--schema-annotation-count (node)
+  "Count every x-mcp-header key in NODE at any depth."
+  (cond
+   ((vectorp node)
+    (cl-loop for item across node
+             sum (mcp--schema-annotation-count item)))
+   ((and (consp node) (keywordp (car node)))
+    (cl-loop for (key value) on node by #'cddr
+             sum (+ (if (eq key :x-mcp-header) 1 0)
+                    (mcp--schema-annotation-count value))))
+   (t 0)))
+
+(defun mcp--property-annotations (schema path)
+  "Collect (PATH . NAME) for x-mcp-header annotations in SCHEMA.
+PATH is the property chain from the schema root.  Only chains of
+`properties' keys are followed, which is what the specification calls
+statically reachable."
+  (let (annotations
+        (properties (plist-get schema :properties)))
+    (cl-loop for (key value) on properties by #'cddr
+             do (let ((header (plist-get value :x-mcp-header))
+                      (sub-path (append path (list key))))
+                  (when header
+                    (push (cons sub-path header) annotations))
+                  (when (plist-get value :properties)
+                    (setq annotations
+                          (append (mcp--property-annotations value sub-path)
+                                  annotations)))))
+    annotations))
+
+(defun mcp--schema-at-path (schema path)
+  "Return the subschema of SCHEMA at PATH."
+  (let ((node schema))
+    (dolist (key path node)
+      (setq node (plist-get (plist-get node :properties) key)))))
+
+(defun mcp--invalid-tool (format-string &rest args)
+  "Signal `mcp-invalid-tool' with FORMAT-STRING and ARGS."
+  (signal 'mcp-invalid-tool (list (apply #'format format-string args))))
+
+(defun mcp--check-header-name (name tool-name)
+  "Signal unless NAME is a usable header name for TOOL-NAME."
+  (unless (mcp--valid-header-name-p name)
+    (mcp--invalid-tool "tool %s annotates a parameter with an invalid header name %S"
+                       tool-name name)))
+
+(defun mcp--check-header-type (schema name tool-name)
+  "Signal unless the type of SCHEMA suits a header called NAME.
+TOOL-NAME names the tool under inspection."
+  (let ((type (plist-get schema :type)))
+    (unless (member type '("string" "boolean" "integer"))
+      (mcp--invalid-tool
+       "tool %s mirrors %s into a header but its type %S cannot be sent"
+       tool-name name (or type "missing")))))
+
+(defun mcp--tool-header-fields (tool)
+  "Return (PATH . HEADER-NAME) pairs for the x-mcp-header of TOOL.
+Signal `mcp-invalid-tool' when an annotation breaks a rule, which makes
+the whole tool definition invalid."
+  (let* ((tool-name (plist-get tool :name))
+         (schema (plist-get tool :inputSchema))
+         (annotations (mcp--property-annotations schema nil))
+         (names nil))
+    (unless (= (length annotations)
+               (mcp--schema-annotation-count schema))
+      (mcp--invalid-tool
+       "tool %s annotates a parameter that is not statically reachable"
+       tool-name))
+    (dolist (annotation annotations)
+      (let ((name (cdr annotation)))
+        (mcp--check-header-name name tool-name)
+        (mcp--check-header-type (mcp--schema-at-path schema (car annotation))
+                                name tool-name)
+        (push name names)))
+    (unless (= (length names)
+               (length (delete-dups (mapcar #'downcase names))))
+      (mcp--invalid-tool
+       "tool %s uses one header name for different parameters"
+       tool-name))
+    annotations))
+
+(defun mcp--validated-tools (tools)
+  "Return TOOLS without definitions the transport must reject.
+TOOLS is a vector of tool definitions."
+  (let ((kept []))
+    (dolist (tool (append tools nil))
+      (condition-case err
+          (progn
+            (mcp--tool-header-fields tool)
+            (setq kept (vconcat kept (vector tool))))
+        (error
+         (message "[mcp] rejecting tool %s: %s"
+                  (plist-get tool :name)
+                  (error-message-string err)))))
+    kept))
+
+(defun mcp--path-value (arguments path)
+  "Return the value of PATH inside ARGUMENTS, or nil when absent."
+  (let ((node arguments))
+    (dolist (key path node)
+      (setq node (and (consp node) (plist-get node key))))))
+
+(defun mcp--header-mirrorable-p (value name tool-name)
+  "Return non-nil when VALUE may travel in the header called NAME.
+Only values JavaScript represents exactly may be mirrored, so an integer
+beyond that range is dropped with a warning instead of being sent."
+  (cond
+   ((null value) nil)
+   ((integerp value)
+    (if (<= (abs value) mcp--header-integer-limit)
+        t
+      (message "[mcp] not mirroring %s of %s into %s: outside the safe integer range"
+               value tool-name name)
+      nil))
+   (t t)))
+
+(defun mcp--tool-param-headers (connection tool-name arguments)
+  "Return Mcp-Param headers for TOOL-NAME called with ARGUMENTS.
+TOOL-NAME is looked up in the tools of CONNECTION, which carry the
+annotations that name each header."
+  (when-let* ((tool (cl-find tool-name
+                            (mcp--tools connection)
+                            :test #'equal
+                            :key (lambda (tool) (plist-get tool :name)))))
+    (cl-loop for (path . name) in (mcp--tool-header-fields tool)
+             for value = (mcp--path-value arguments path)
+             when (mcp--header-mirrorable-p value name tool-name)
+             collect (cons (concat "Mcp-Param-" name)
+                           (mcp--header-value value)))))
+
+(defun mcp--http-headers (connection args)
+  "Return the request headers for ARGS on CONNECTION.
+ARGS holds the JSON-RPC method, parameters and id of the message."
+  (let* ((method (plist-get args :method))
+         (params (plist-get args :params))
+         (name (when (member method mcp--methods-with-name)
+                 (or (plist-get params :name)
+                     (plist-get params :uri)))))
+    (append
+     '(("Content-Type" . "application/json")
+       ("Accept" . "application/json, text/event-stream"))
+     (list (cons "MCP-Protocol-Version" mcp--protocol-version)
+           (cons "Mcp-Method" method))
+     (when name
+       (list (cons "Mcp-Name" (mcp--header-value name))))
+     (when-let* ((token (mcp--resolve-value (mcp--token connection))))
+       (list (cons "Authorization" (concat "Bearer " token))))
+     (mcp--headers connection)
+     (when (equal method "tools/call")
+       (mcp--tool-param-headers connection
+                                (plist-get params :name)
+                                (plist-get params :arguments))))))
+
+(defconst mcp--cancelled-code -32800
+  "Error code reported locally for a request the client cancelled.")
+
+(defun mcp--http-cancel (connection request-id)
+  "Close the response stream of REQUEST-ID on CONNECTION.
+Return non-nil when a stream was open.  Closing the stream is how the
+transport withdraws a request: the revision has no resumable streams and
+no session to cancel within."
+  (let ((state (gethash request-id mcp--http-streams)))
+    (when (and state
+               (not (eq state :finished))
+               (eq (plist-get state :connection) connection))
+      (when-let* ((proc (plist-get state :process)))
+        (when (process-live-p proc)
+          (delete-process proc))
+        (when (buffer-live-p (process-buffer proc))
+          (kill-buffer (process-buffer proc))))
+      (puthash request-id :finished mcp--http-streams)
+      t)))
+
+(defun mcp--http-cancel-streams (connection)
+  "Close every response stream belonging to CONNECTION."
+  (let (ids)
+    (maphash (lambda (request-id state)
+               (when (and (not (eq state :finished))
+                          (eq (plist-get state :connection) connection))
+                 (push request-id ids)))
+             mcp--http-streams)
+    (dolist (request-id ids)
+      (mcp--http-cancel connection request-id))))
+
+(defun mcp--http-post (connection body headers request-id)
+  "POST BODY to CONNECTION with HEADERS.
+REQUEST-ID identifies the request the response carries, or nil for a
+notification.  Responses stream back into the JSON-RPC layer as they
+arrive, so a server may send progress notifications before the reply."
+  (when request-id
+    (mcp--http-prune-streams)
+    (puthash request-id
+             (list :connection connection :phase 'headers :pending "")
+             mcp--http-streams))
+  (let ((plz-curl-default-args (append plz-curl-default-args '("--no-buffer"))))
+    (plz 'post
+         (mcp--http-endpoint connection)
+         :headers headers
+         :body body
+         :body-type 'text
+         :as 'response
+         :timeout (mcp--timeout connection)
+         :connect-timeout 10
+         :filter (lambda (proc text)
+                   (mcp--http-consume connection request-id proc text))
+         ;; Whether curl succeeded or not, the stream ends here.  A JSON-RPC
+         ;; error body already reached the connection through the filter, so
+         ;; a non-2xx status needs no separate report.
+         :else (lambda (_err) (mcp--http-finish connection request-id))
+         :then (lambda (_response) (mcp--http-finish connection request-id))
+         :finally (lambda () (mcp--http-finish connection request-id)))))
 
 (cl-defmethod jsonrpc-connection-send ((connection mcp-process-connection)
                                        &rest args
@@ -363,26 +732,10 @@ The message is sent differently based on connection type:
                                :null-object :json-null)))
     (pcase (mcp--connection-type connection)
       ('http
-       (let* ((url-request-method "POST")
-              (url-request-extra-headers
-               (append '(("Content-Type" . "application/json")
-                         ("Accept" . "application/json, text/event-stream"))
-                       (when-let* ((token (mcp--resolve-value (mcp--token connection))))
-                         (list (cons "Authorization" (concat "Bearer " token))))
-                       (mcp--headers connection)))
-              (url-request-data (encode-coding-string json 'utf-8))
-              (url (format "%s://%s:%s%s"
-                           (if (mcp--tls connection) "https" "http")
-                           (mcp--host connection)
-                           (mcp--port connection)
-                           (mcp--path connection))))
-         ;; No protocol session: every POST stands alone, so there is no
-         ;; session header, no endpoint event and no SSE fallback.
-         (url-retrieve url
-                       (lambda (_status)
-                         (unwind-protect
-                             (mcp--handle-http-response connection (current-buffer))
-                           (kill-buffer (current-buffer)))))))
+       (mcp--http-post connection
+                       json
+                       (mcp--http-headers connection args)
+                       (plist-get args :id)))
       ('stdio
        (process-send-string
         (jsonrpc--process connection)
