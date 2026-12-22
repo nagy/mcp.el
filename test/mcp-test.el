@@ -758,5 +758,31 @@ The echo area is stubbed out, so the dispatcher tests do not print."
                  '("2025-11-25")))
   (should-not (mcp--supported-versions-of nil)))
 
+(ert-deftest mcp-test-hub-command-modes ()
+  "Hub commands name their buffers and display modes stay internal."
+  (require 'mcp-hub)
+  (dolist (command '(mcp-hub-start-server
+                     mcp-hub-close-server
+                     mcp-hub-restart-server
+                     mcp-hub-view-log
+                     mcp-hub-add-root
+                     mcp-hub-remove-root
+                     mcp-hub-view-roots
+                     mcp-hub-show-server-detail))
+    (should (equal (command-modes command) '(mcp-hub-mode))))
+  (dolist (command '(mcp-hub-detail-refresh
+                     mcp-hub-detail-next-heading
+                     mcp-hub-detail-previous-heading
+                     mcp-hub-detail-reading-resource))
+    (should (equal (command-modes command) '(mcp-hub-detail-mode))))
+  (dolist (command '(mcp-hub
+                     mcp-hub-start-all-server
+                     mcp-hub-close-all-server
+                     mcp-hub-restart-all-server
+                     mcp-hub-update))
+    (should-not (command-modes command)))
+  (should-not (commandp 'mcp-hub-mode))
+  (should-not (commandp 'mcp-hub-detail-mode)))
+
 (provide 'mcp-test)
 ;;; mcp-test.el ends here

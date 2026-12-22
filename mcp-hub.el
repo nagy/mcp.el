@@ -281,6 +281,7 @@ argument."
 This function starts the server that is currently highlighted in the *Mcp-Hub*
 buffer. It sets up callbacks for connection status, tools, prompts, and
 resources updates, and refreshes the hub view after starting the server."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0))
@@ -293,6 +294,7 @@ resources updates, and refreshes the hub view after starting the server."
   "Stop the currently selected MCP server.
 This function stops the server that is currently highlighted in the *Mcp-Hub*
 buffer and updates the hub view to reflect the change in status."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0)))
@@ -305,6 +307,7 @@ buffer and updates the hub view to reflect the change in status."
 This function stops and then starts the server that is currently highlighted
 in the *Mcp-Hub* buffer. It's useful for applying configuration changes or
 recovering from errors."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (mcp-hub-close-server)
   (mcp-hub-start-server))
@@ -314,6 +317,7 @@ recovering from errors."
   "View the event log for the currently selected MCP server.
 This function opens a buffer showing the event log for the server that is
 currently highlighted in the *Mcp-Hub* buffer."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0)))
@@ -322,6 +326,7 @@ currently highlighted in the *Mcp-Hub* buffer."
 
 (define-derived-mode mcp-hub-mode tabulated-list-mode "Mcp Hub"
   "A major mode for viewing a list of mcp server."
+  :interactive nil
   (setq-local revert-buffer-function #'mcp-hub-update)
   (setq tabulated-list-format
         [("Name" 18 t)
@@ -353,6 +358,7 @@ currently highlighted in the *Mcp-Hub* buffer."
 (defun mcp-hub-add-root ()
   "Add a root directory to the currently selected MCP server.
 Prompts for a directory path and adds it to the server's roots."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0))
@@ -365,6 +371,7 @@ Prompts for a directory path and adds it to the server's roots."
 (defun mcp-hub-remove-root ()
   "Remove a root directory from the currently selected MCP server.
 Prompts for selection from the server's current roots."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0))
@@ -391,6 +398,7 @@ Prompts for selection from the server's current roots."
 ;;;###autoload
 (defun mcp-hub-view-roots ()
   "View the roots for the currently selected MCP server."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0))
@@ -414,6 +422,7 @@ Prompts for selection from the server's current roots."
 ;;;###autoload
 (defun mcp-hub-show-server-detail ()
   "View the detail info for the currently selected MCP server."
+  (declare (modes mcp-hub-mode))
   (interactive)
   (when-let* ((server (tabulated-list-get-entry))
               (name (elt server 0)))
@@ -450,7 +459,7 @@ Prompts for selection from the server's current roots."
 
 (define-derived-mode mcp-hub-detail-mode special-mode "MCP Hub Detail"
   "Major mode for displaying MCP server information with outline support."
-
+  :interactive nil
   (setq-local buffer-read-only t)
 
   (setq-local imenu-create-index-function #'mcp-hub-detail-imenu-index-function)
@@ -564,6 +573,7 @@ Prompts for selection from the server's current roots."
 ;;;###autoload
 (defun mcp-hub-detail-refresh ()
   "Refresh current server info."
+  (declare (modes mcp-hub-detail-mode))
   (interactive)
   (when-let* ((name (get-text-property (point-min) 'mcp-server-name)))
     (if-let* ((connection (gethash name mcp-server-connections)))
@@ -576,6 +586,7 @@ Prompts for selection from the server's current roots."
 ;;;###autoload
 (defun mcp-hub-detail-next-heading ()
   "Next title."
+  (declare (modes mcp-hub-detail-mode))
   (interactive)
   (let ((pos (next-single-property-change (point) 'face)))
     (while (and pos (not (memq (get-text-property pos 'face) '(outline-1 outline-2))))
@@ -587,6 +598,7 @@ Prompts for selection from the server's current roots."
 ;;;###autoload
 (defun mcp-hub-detail-previous-heading ()
   "Previous title."
+  (declare (modes mcp-hub-detail-mode))
   (interactive)
   (let ((pos (previous-single-property-change (point) 'face)))
     (while (and pos
@@ -602,6 +614,7 @@ Prompts for selection from the server's current roots."
 
 Get the resource URI at point, look up the connection from the buffer's
 server name, then fetch and display the resource content."
+  (declare (modes mcp-hub-detail-mode))
   (interactive)
   (let* ((uri (get-text-property (point) 'resource-uri))
          (name (get-text-property (point-min) 'mcp-server-name))
